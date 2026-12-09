@@ -238,9 +238,17 @@ data/
 
 每个回收目标按三步持久化推进：
 
-1. 作业日志 `jobs/rc-*.json` 落盘（含完整目标清单）；manifest 条目置 `reclaiming` 并原子保存——**回收意图先持久化**；
+1. 作业日志 `jobs/rc-*.json` 落盘（含完整目标清单）；manifest 条目置 `reclaiming`，
+   同时记录**删除前文件长度**（`reclaim_freed_bytes`，开始处理时正文已缺失则记 0）与
+   **归属作业**（`reclaim_job`），原子保存——回收意图与释放量依据先持久化；
 2. `unlink` 正文并 fsync 目录（ENOENT 视为已删除，幂等）；
-3. manifest 条目置 `reclaimed`（墓碑，保留历史复检标记）并保存；作业目标记 `done` 并原子更新日志。
+3. manifest 条目置 `reclaimed`（墓碑，保留历史复检标记）并保存；作业目标记 `done`、
+   累加 `freed_bytes` 并原子更新日志。
+
+释放量归属规则：两个作业选中同一版时，只有实际删除它的作业（`reclaim_job` 指向者）
+计入该版释放量，另一作业记 0；强停发生在「删正文后、写作业日志前」时，重启按
+manifest 中已落盘的 `reclaim_freed_bytes`/`reclaim_job` 补记到原作业，
+再重启也不会漏记或重复计入。
 
 启动恢复 `Store.recover()` 在对外服务前执行：
 

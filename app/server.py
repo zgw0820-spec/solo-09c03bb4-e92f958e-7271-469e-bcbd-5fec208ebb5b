@@ -13,8 +13,11 @@
 * 重启恢复：删除 staging 中尚未提交的半写表、回收崩溃在回收流程中的旧版、
   清理孤儿正文、重新校验每个探头的最新版并重建待复检状态。
 * 检定员回收旧版磁盘占用：回收意图先持久化到 jobs/ 与 manifest（reclaiming），
-  再 unlink 正文、再把版本置为 reclaimed；流程可在后台执行，期间上传不受阻塞；
-  强停后重启由 recover() 幂等续做，已提交新表与待复检状态均保留。
+  并随意图落盘删除前文件长度（reclaim_freed_bytes，正文已缺失记 0）与归属作业
+  （reclaim_job），再 unlink 正文、再把版本置为 reclaimed；流程可在后台执行，
+  期间上传不受阻塞；强停后重启由 recover() 幂等续做，逐版结果与 freed_bytes
+  按落盘依据补记到实际删除它的作业，不漏记、不重复计入，
+  已提交新表与待复检状态均保留。
 
 仅使用 Python 标准库，容器内无需 pip 安装任何依赖。
 """
@@ -244,14 +247,24 @@ class Store:
             # 2) 载入权威 manifest
             self._load_manifest_locked()
 
-            # 3) 续做 manifest 中停在 reclaiming 的版本（强停发生在回收中途）
+            # 3) 续做 manifest 中停在 reclaiming 的版本（强停发生在回收中途）。
+            #    释放量在进入回收流程时已记入 entry["reclaim_freed_bytes"]（删除前
+            #    文件长度；开始处理时正文已缺失则为 0），此处只做幂等收尾；归属到
+            #    具体作业由第 4 步按 entry["reclaim_job"] 判定。
             for probe_id, probe in list(self.manifest["probes"].items()):
                 for version, entry in list(probe.get("versions", {}).items()):
                     if entry.get("lifecycle") == LIFECYCLE_RECLAIMING:
-                        self._finish_reclaim_locked(probe_id, int(version), entry)
-                        report["reclaim_targets_finished"] += 1
+                        try:
+                            self._finish_reclaim_locked(probe_id, int(version), entry)
+                            report["reclaim_targets_finished"] += 1
+                        except OSError as exc:
+                            # unlink 失败不拖垮恢复：保留 reclaiming，下次重启再试
+                            print(f"[recover] 收尾 {probe_id}@v{version} 回收失败，"
+                                  f"保留 reclaiming 待下次重启: {exc}", flush=True)
 
-            # 4) 依据回收作业日志续做并把作业标记为 recovered
+            # 4) 依据回收作业日志续做：补记逐版结果与 freed_bytes，再把作业标记 recovered。
+            #    释放量归属规则：只归实际删除该版的作业（manifest 中 reclaim_job 指向它）；
+            #    其它选中同一版的作业记 0，避免两个作业重复计入同一批字节。
             if os.path.isdir(self.jobs_dir):
                 for name in sorted(os.listdir(self.jobs_dir)):
                     if not (name.startswith("rc-") and name.endswith(".json")):
@@ -263,27 +276,76 @@ class Store:
                     except Exception as exc:
                         print(f"[recover] 跳过无法读取的作业日志 {name}: {exc}", flush=True)
                         continue
-                    if job.get("status") in ("running", "pending"):
-                        changed = False
-                        for target in job.get("targets", []):
-                            if target.get("state") == "done":
+                    if job.get("status") not in ("running", "pending"):
+                        continue
+                    job_id = job.get("id") or name[:-len(".json")]
+                    job.setdefault("reclaimed", [])
+                    job["freed_bytes"] = int(job.get("freed_bytes", 0) or 0)
+                    all_done = True
+                    for target in job.get("targets", []):
+                        if target.get("state") == "done":
+                            continue  # 崩溃前已落盘的结果不重算，保证不重复计入
+                        probe_id = target["probe_id"]
+                        version = int(target["version"])
+                        probe = self.manifest["probes"].get(probe_id)
+                        entry = (probe or {}).get("versions", {}).get(str(version))
+                        credit = 0
+                        result_status = "reclaimed"
+                        if entry is None:
+                            result_status = "version_missing"
+                        elif entry.get("lifecycle") == LIFECYCLE_RECLAIMED:
+                            # 正文已被删除：释放量只归实际删除它的那个作业
+                            if entry.get("reclaim_job") == job_id:
+                                credit = int(entry.get("reclaim_freed_bytes", 0) or 0)
+                            else:
+                                result_status = "already_reclaimed"
+                        else:
+                            if entry.get("lifecycle") != LIFECYCLE_RECLAIMING:
+                                # 最新版始终受保护（正常选目标时已排除，这里兜底）
+                                latest = int((probe or {}).get("latest_version", 0) or 0)
+                                if version == latest:
+                                    target["state"] = "skipped"
+                                    target["error"] = "latest_version_protected"
+                                    target["recovered"] = True
+                                    job["updated_at"] = now_iso()
+                                    atomic_write_json(jpath, job)
+                                    continue
+                                # 崩溃发生在本作业处理该版之前：现在以本作业名义
+                                # 发起回收，先持久化删除前文件长度再 unlink
+                                self._begin_reclaim_locked(probe_id, version, entry, job_id)
+                                self._save_manifest_locked()
+                            try:
+                                freed = self._finish_reclaim_locked(probe_id, version, entry)
+                            except OSError as exc:
+                                all_done = False
+                                print(f"[recover] 作业 {job_id} 目标 {probe_id}@v{version} "
+                                      f"收尾失败，下次重启再试: {exc}", flush=True)
                                 continue
-                            probe_id = target["probe_id"]
-                            version = int(target["version"])
-                            probe = self.manifest["probes"].get(probe_id)
-                            entry = (probe or {}).get("versions", {}).get(str(version))
-                            if entry is not None and entry.get("lifecycle") != LIFECYCLE_RECLAIMED:
-                                self._finish_reclaim_locked(probe_id, version, entry)
-                            target["state"] = "done"
-                            target["recovered"] = True
-                            changed = True
-                            report["reclaim_targets_finished"] += 1
-                        job["status"] = "recovered"
-                        job["recovered_at"] = now_iso()
+                            self._save_manifest_locked()
+                            # reclaiming 条目可能是别的作业发起的：只归发起者
+                            if entry.get("reclaim_job") == job_id:
+                                credit = freed
+                            else:
+                                result_status = "already_reclaimed"
+                        target["state"] = "done"
+                        target["recovered"] = True
+                        target["result"] = {"probe_id": probe_id, "version": version,
+                                            "status": result_status, "freed_bytes": credit}
+                        job["reclaimed"].append({"version": version,
+                                                 "size": target.get("size", 0),
+                                                 "freed_bytes": credit})
+                        job["freed_bytes"] += credit
+                        report["reclaim_targets_finished"] += 1
                         job["updated_at"] = now_iso()
                         atomic_write_json(jpath, job)
+                    if all_done:
+                        job["status"] = "recovered"
+                        job["recovered_at"] = now_iso()
                         report["jobs_recovered"] += 1
-                        print(f"[recover] 回收作业 {job.get('id', name)} 已续做完成", flush=True)
+                    job["updated_at"] = now_iso()
+                    atomic_write_json(jpath, job)
+                    print(f"[recover] 回收作业 {job_id} 已续做完成"
+                          f"（freed_bytes={job['freed_bytes']}）", flush=True)
 
             # 5) 清理孤儿正文：磁盘上存在但 manifest 无任何条目引用的 body
             referenced = set()
@@ -454,7 +516,8 @@ class Store:
                 versions.append({k: e.get(k) for k in (
                     "version", "sha256", "size", "content_type", "note",
                     "created_at", "committed_at", "lifecycle", "body_present",
-                    "integrity", "review_status", "verified_at", "reclaimed_at")})
+                    "integrity", "review_status", "verified_at", "reclaimed_at",
+                    "reclaim_freed_bytes", "reclaim_job")})
             distribution = self._distribution_locked(latest_entry)
             stored_bytes = sum(int(e.get("size", 0)) for e in probe["versions"].values()
                                if e.get("lifecycle") == LIFECYCLE_COMMITTED)
@@ -607,26 +670,53 @@ class Store:
                 continue
         return out
 
-    def _finish_reclaim_locked(self, probe_id: str, version: int, entry: dict) -> int:
-        """幂等完成单个版本回收：unlink 正文（如还在）并置 reclaimed。返回释放字节。"""
-        freed = 0
+    def _begin_reclaim_locked(self, probe_id: str, version: int, entry: dict,
+                              job_id: str | None) -> None:
+        """回收阶段一：记录回收意图、归属作业与「删除前文件长度」。
+
+        释放量按删除前的文件长度计算；开始处理该版时正文已缺失的记 0。
+        本方法只改内存——调用方必须在 unlink 正文之前落盘 manifest，
+        这样即使删正文后立刻强停，重启仍能知道这版由谁删、删前多大。"""
         rel = entry.get("file")
+        pre_size = 0
         if rel:
-            abs_path = self.body_abs_path(rel)
             try:
-                st = os.stat(abs_path)
-                freed = st.st_size
+                pre_size = os.stat(self.body_abs_path(rel)).st_size
+            except FileNotFoundError:
+                pre_size = 0
+        entry["reclaim_freed_bytes"] = int(pre_size)
+        entry["reclaim_job"] = job_id
+        entry["reclaim_started_at"] = now_iso()
+        entry["lifecycle"] = LIFECYCLE_RECLAIMING
+
+    def _finish_reclaim_locked(self, probe_id: str, version: int, entry: dict) -> int:
+        """回收阶段二+三（幂等）：unlink 正文（如还在）并置 reclaimed 墓碑。返回释放字节。
+
+        释放量以阶段一记录的 reclaim_freed_bytes（删除前文件长度）为准；
+        兼容无记录的旧状态：文件仍在则按当前长度计，已缺失记 0。"""
+        rel = entry.get("file")
+        abs_path = self.body_abs_path(rel) if rel else None
+        recorded = entry.get("reclaim_freed_bytes")
+        if recorded is None:
+            recorded = 0
+            if abs_path:
+                try:
+                    recorded = os.stat(abs_path).st_size
+                except FileNotFoundError:
+                    recorded = 0
+        freed = int(recorded)
+        if abs_path:
+            try:
                 os.unlink(abs_path)
                 fsync_dir(os.path.dirname(abs_path))
             except FileNotFoundError:
-                freed = int(entry.get("size", 0))
-            except OSError:
-                #  unlink 失败不应让恢复流程崩溃；保留 reclaiming，下次重启再试
-                raise
+                pass
+            # 其它 OSError 向上抛：条目保持 reclaiming，下次重启/调用幂等重试
         entry["lifecycle"] = LIFECYCLE_RECLAIMED
         entry["body_present"] = False
         entry["reclaimed_at"] = now_iso()
         entry["integrity"] = "reclaimed"
+        entry["reclaim_freed_bytes"] = freed
         if entry.get("review_status") == REVIEW_PENDING:
             entry["review_status"] = REVIEW_PENDING  # 历史待复检标记保留
         else:
@@ -645,12 +735,11 @@ class Store:
                 raise HttpError(404, "version_not_found",
                                 f"探头 {probe_id} 不存在 v{version} 版本")
             if entry.get("lifecycle") == LIFECYCLE_RECLAIMED:
+                # 已被其它作业/请求删除：本次调用没有释放任何字节
                 return {"probe_id": probe_id, "version": version, "status": "already_reclaimed",
                         "freed_bytes": 0}
-            # 阶段一：持久化回收意图（即使此刻强停，重启也会续做）
-            entry["lifecycle"] = LIFECYCLE_RECLAIMING
-            entry["reclaim_job"] = job_id
-            entry["reclaim_started_at"] = now_iso()
+            # 阶段一：持久化回收意图 + 删除前文件长度 + 归属作业（强停后重启按此续算）
+            self._begin_reclaim_locked(probe_id, version, entry, job_id)
             self._save_manifest_locked()
             # 阶段二：删除正文 + 阶段三：标记已回收（同一临界区内完成 unlink）
             freed = self._finish_reclaim_locked(probe_id, version, entry)
@@ -1598,8 +1687,11 @@ curl -sS http://localhost:8000/jobs/rc-xxxxxxxxxxxxxxxx
 # 回收单个旧版（最新版受保护，返回 409）
 curl -sS -X DELETE http://localhost:8000/probes/P-001/calibrations/1</pre>
 <p>回收采用持久化状态机：作业日志 <code>data/jobs/rc-*.json</code> 与 manifest 中
-<code>lifecycle: reclaiming → reclaimed</code> 先落盘再删正文。
-回收中 <code>docker compose kill</code> 强停后重启，恢复流程会幂等续做：
+<code>lifecycle: reclaiming → reclaimed</code> 先落盘再删正文；进入回收流程时一并持久化
+删除前文件长度（<code>reclaim_freed_bytes</code>，正文已缺失记 0）与归属作业
+（<code>reclaim_job</code>）。释放量只归实际删除该版的作业；回收中
+<code>docker compose kill</code> 强停后重启，恢复流程按作业日志与 manifest 幂等续做并
+补记逐版结果与 freed_bytes，不漏记也不重复计入；
 已提交的新表可正常下载，待复检状态由校验重建并保留，不会出现半回收的不一致。</p>
 
 <h2>5. 断电/强停恢复语义</h2>

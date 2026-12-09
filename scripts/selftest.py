@@ -412,6 +412,38 @@ def main() -> int:
         r = request("GET", "/probes/P-REC/calibrations/latest")
         check("P-REC 最新 v2 回收后仍可下载", r.status == 200 and r.body == b"rec v2 body\n")
 
+        # 两个作业选中同一版：释放量只归实际删除它的作业
+        dup_body = b"P-DUP v1 body 1234567890\n"
+        upload_raw("P-DUP", dup_body)
+        upload_raw("P-DUP", b"P-DUP v2 body\n")
+        r = request("POST", "/probes/P-DUP/reclaim", body={"versions": [1]})
+        j1 = r.json()
+        check("第一个作业删除 v1 并计入释放量",
+              r.status == 200 and j1.get("freed_bytes") == len(dup_body), str(j1)[:250])
+        r = request("POST", "/probes/P-DUP/reclaim", body={"versions": [1]})
+        j2 = r.json()
+        j2_result = ((j2.get("targets") or [{}])[0].get("result") or {})
+        check("第二个作业选中同一版但释放量记 0（already_reclaimed）",
+              r.status == 200 and j2.get("freed_bytes") == 0 and
+              (j2.get("reclaimed") or [{}])[0].get("freed_bytes") == 0 and
+              j2_result.get("status") == "already_reclaimed" and
+              j2_result.get("freed_bytes") == 0,
+              str(j2)[:250])
+
+        # 开始处理该版时正文已缺失 -> 释放量记 0
+        upload_raw("P-GONE", b"P-GONE v1 body\n")
+        upload_raw("P-GONE", b"P-GONE v2 body\n")
+        os.unlink(body_path_of(DATA_DIR, "P-GONE", 1))  # 带外删除正文，模拟已缺失
+        r = request("POST", "/probes/P-GONE/reclaim", body={"keep": 1})
+        jg = r.json()
+        check("正文已缺失的版回收释放量记 0",
+              r.status == 200 and jg.get("freed_bytes") == 0 and
+              (jg.get("reclaimed") or [{}])[0].get("freed_bytes") == 0, str(jg)[:250])
+        r = request("GET", "/probes/P-GONE/calibrations/1")
+        check("缺失正文版回收后 -> 410", r.status == 410)
+        r = request("GET", "/probes/P-GONE/calibrations/latest")
+        check("P-GONE 最新 v2 不受影响", r.status == 200 and r.body == b"P-GONE v2 body\n")
+
         # --- 6. 回收中强停 + 重启恢复（核心场景） ----------------------------
         print("\n[selftest] === 回收中 SIGKILL 场景 ===")
         crash_bodies: dict[int, bytes] = {}
@@ -449,6 +481,20 @@ def main() -> int:
         check("异步回收返回 202 + job_id", r.status == 202 and bool(jr.get("job_id")), r.body[:250])
         job_id = jr.get("job_id")
         check("回收目标包含 v1..v23", jr.get("targets") == list(range(1, 24)), str(jr.get("targets")))
+
+        # 另一探头 P-CRASH2：两个后台作业选中同一批版本，验证跨强停的释放量归属
+        dup2_bodies: dict[int, bytes] = {}
+        for i in range(1, 7):
+            b = f"P-CRASH2 calibration body version {i}\n".encode("utf-8") * 300
+            dup2_bodies[i] = b
+            upload_raw("P-CRASH2", b)
+        r = request("POST", "/probes/P-CRASH2/reclaim",
+                     body={"versions": [1, 2, 3, 4, 5], "async": True, "step_delay_ms": 150})
+        job_a = r.json().get("job_id")
+        r = request("POST", "/probes/P-CRASH2/reclaim",
+                     body={"versions": [1, 2, 3, 4, 5], "async": True, "step_delay_ms": 150})
+        job_b = r.json().get("job_id")
+        check("两个作业同时选中 P-CRASH2 同一批版本", bool(job_a) and bool(job_b) and job_a != job_b)
 
         time.sleep(0.7)  # 让 worker 处理若干目标（约 4~6 个）
 
@@ -498,6 +544,43 @@ def main() -> int:
         check("作业状态为 completed/recovered", job.get("status") in ("completed", "recovered"),
               str(job.get("status")))
         check("全部回收目标 done", all(s == "done" for s in states) and len(states) == 23, str(states))
+
+        # 释放量必须与实际删除一致：v1..v23 正文删除前长度之和（漏算/重复计入都算失败）
+        expected_freed = sum(len(crash_bodies[i]) for i in range(1, 24))
+        check("作业 freed_bytes 等于 v1..v23 正文长度之和（含强停前刚删的那版）",
+              job.get("freed_bytes") == expected_freed,
+              f"freed_bytes={job.get('freed_bytes')} expected={expected_freed}")
+        per_target = {int(t["version"]): t for t in job.get("targets", [])}
+        bad = {i: (per_target.get(i) or {}).get("result") for i in range(1, 24)
+               if ((per_target.get(i) or {}).get("result") or {}).get("freed_bytes")
+               != len(crash_bodies[i])}
+        check("逐版结果 result.freed_bytes 与各版删除前长度一致", not bad, str(bad)[:300])
+        rec_map = {int(x["version"]): x for x in job.get("reclaimed", [])}
+        check("job.reclaimed 覆盖全部 23 个目标且释放量一致",
+              len(rec_map) == 23 and
+              all(rec_map[i]["freed_bytes"] == len(crash_bodies[i]) for i in range(1, 24)),
+              f"n={len(rec_map)}")
+
+        # 两个作业选中同一版（跨强停）：每版释放量只归实际删除它的作业，总额不重复
+        ra = request("GET", f"/jobs/{job_a}").json().get("job", {})
+        rb = request("GET", f"/jobs/{job_b}").json().get("job", {})
+        fa = {int(x["version"]): int(x.get("freed_bytes", 0)) for x in ra.get("reclaimed", [])}
+        fb = {int(x["version"]): int(x.get("freed_bytes", 0)) for x in rb.get("reclaimed", [])}
+        dup2_expected = sum(len(dup2_bodies[i]) for i in range(1, 6))
+        check("两个竞争作业状态均为 completed/recovered",
+              ra.get("status") in ("completed", "recovered") and
+              rb.get("status") in ("completed", "recovered"),
+              f"{ra.get('status')}/{rb.get('status')}")
+        check("两个竞争作业目标全部 done",
+              all(t.get("state") == "done" for t in ra.get("targets", [])) and
+              all(t.get("state") == "done" for t in rb.get("targets", [])))
+        check("同一版只归一个作业（每版恰一个作业计入其删除前长度）",
+              all(sorted([fa.get(i, 0), fb.get(i, 0)]) == [0, len(dup2_bodies[i])]
+                  for i in range(1, 6)),
+              f"A={fa} B={fb}")
+        check("两个作业 freed_bytes 之和等于实际删除总量（不重复计入）",
+              int(ra.get("freed_bytes", 0)) + int(rb.get("freed_bytes", 0)) == dup2_expected,
+              f"A={ra.get('freed_bytes')} B={rb.get('freed_bytes')} expected={dup2_expected}")
 
         # 旧版确实被回收（恢复续做完成）
         r = request("GET", "/probes/P-CRASH/calibrations/1")
@@ -553,6 +636,19 @@ def main() -> int:
         # 回收作业列表可查
         r = request("GET", "/reclaims")
         check("回收作业列表含本次作业", r.status == 200 and any(j["id"] == job_id for j in r.json()["jobs"]))
+        # 二次重启后释放量既不漏记也不重复计入
+        r = request("GET", f"/jobs/{job_id}")
+        job3 = r.json().get("job", {})
+        check("二次重启后作业 freed_bytes 保持不变（不重复计入）",
+              job3.get("freed_bytes") == expected_freed,
+              f"freed_bytes={job3.get('freed_bytes')} expected={expected_freed}")
+        check("二次重启后逐版结果仍全部 done",
+              all(t.get("state") == "done" for t in job3.get("targets", [])))
+        ra3 = request("GET", f"/jobs/{job_a}").json().get("job", {})
+        rb3 = request("GET", f"/jobs/{job_b}").json().get("job", {})
+        check("二次重启后两个竞争作业 freed_bytes 之和仍等于实际删除总量",
+              int(ra3.get("freed_bytes", 0)) + int(rb3.get("freed_bytes", 0)) == dup2_expected,
+              f"A={ra3.get('freed_bytes')} B={rb3.get('freed_bytes')} expected={dup2_expected}")
         kill_proc(proc3, signal.SIGTERM)
         proc3 = None
 
