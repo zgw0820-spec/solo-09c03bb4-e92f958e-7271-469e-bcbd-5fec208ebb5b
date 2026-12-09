@@ -1,0 +1,10 @@
+.git
+.gitignore
+data/
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+scripts/
+README.md
+selftest-*.log

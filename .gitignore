@@ -1,0 +1,13 @@
+# 运行期数据（由 Docker Compose 绑定挂载 ./data 使用）
+/data/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 日志与临时文件
+*.log
+/tmp/
